@@ -1,0 +1,28 @@
+# Terraform state
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+
+# Environment-specific values — contain account IDs
+# env/dev/dev.tfvars
+# env/prod/prod.tfvars
+# env/stg/stg.tfvars
+
+# Temp files from provisioners
+buildspec_updated.txt
+auth_trust.json
+unauth_trust.json
+cors.json
+bundle_source.json
+table_input.json
+
+# CRITICAL: QuickSight embed URL response — contains auth tokens
+# This file was already committed — rotate the QuickSight session immediately
+response.json
+
+# Sensitive outputs
+*.pem
+*.key
+# *.zip

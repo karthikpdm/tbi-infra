@@ -1,0 +1,1 @@
+{"resourceType":"datasource","dataSourceId":"tbi_caseevent_datasource_uat","name":"tbi_caseevent_datasource_uat","type":"ATHENA","dataSourceParameters":{"athenaParameters":{"workGroup":"tbi_dems_athena_workgroup_uat"}},"sslProperties":{"disableSsl":false}}

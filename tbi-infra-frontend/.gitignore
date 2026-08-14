@@ -1,0 +1,22 @@
+# Terraform state
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+
+# Environment-specific values — contain account IDs
+# env/dev/dev.tfvars
+# env/prod/prod.tfvars
+# env/stg/stg.tfvars
+
+# Temp files created by provisioners
+buildspec_updated.txt
+auth_trust.json
+unauth_trust.json
+cors.json
+
+# Sensitive outputs
+*.pem
+*.key
+response.json

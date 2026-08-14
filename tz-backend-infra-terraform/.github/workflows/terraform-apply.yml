@@ -1,0 +1,130 @@
+name: Terraform Apply
+
+on:
+  pull_request:
+    branches:
+      - main
+      # - dev
+      # - qa
+
+  workflow_dispatch:
+    # inputs:
+    #   environment:
+    #     description: "Environment to deploy"
+    #     required: true
+    #     type: choice
+    #     options:
+    #       - dev
+    #       - qa
+    #       - prod
+    #     default: dev
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  terraform-plan:
+    name: Terraform Apply Pipeline
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: bash
+
+    # ✅ Proper ENV handling (works for PR + manual)
+    env:
+      ENV: ${{ github.event.inputs.environment || 'dev' }}
+      TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+      
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ✅ Fix role mapping
+      - name: Set AWS Role
+        run: |
+          if [ "$TARGET_BRANCH" == "dev" ]; then
+            # echo "ROLE=arn:aws:iam::770410989764:role/terraform" >> $GITHUB_ENV
+            echo "AWS_REGION=us-west-2" >> $GITHUB_ENV
+          elif [ "$TARGET_BRANCH" == "qa" ]; then
+            # echo "ROLE=arn:aws:iam::770410989764:role/terraform" >> $GITHUB_ENV
+            echo "AWS_REGION=ap-south-1" >> $GITHUB_ENV
+          elif [ "$TARGET_BRANCH" == "test" ]; then
+            # echo "ROLE=arn:aws:iam::770410989764:role/terraform" >> $GITHUB_ENV
+            echo "AWS_REGION=us-east-2" >> $GITHUB_ENV
+          fi
+      
+      
+      - name: Print Selected Role (Before Assume)
+        run: |
+          echo "TARGET_BRANCH=$TARGET_BRANCH"
+          echo "ROLE_TO_ASSUME=$ROLE"
+
+      # ✅ Debug (FIXED)
+      - name: Debug GitHub Context
+        run: |
+          echo "EVENT=$GITHUB_EVENT_NAME"
+          echo "REF=$GITHUB_REF"
+          echo "REF_NAME=$GITHUB_REF_NAME"
+          echo "BASE_REF=$GITHUB_BASE_REF"
+          echo "HEAD_REF=$GITHUB_HEAD_REF"
+
+          
+          echo "TARGET_BRANCH=$TARGET_BRANCH"
+
+          echo "ENV=$ENV"
+          echo "ROLE=$ROLE"
+          echo "AWS_REGION=$AWS_REGION"
+
+      # ✅ Configure AWS (IMPORTANT - you commented this earlier)
+      # - name: Configure AWS Credentials
+      #   uses: aws-actions/configure-aws-credentials@v4
+      #   with:
+      #     role-to-assume: ${{ env.ROLE }}
+      #     aws-region: ${{ env.AWS_REGION }}
+
+      - name: Configure AWS Credentials12  
+        env:  
+          AWS_ACCESS_KEY_ID: ${{ secrets.ACCESSKEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SECRETKEY }} 
+        run: |    
+          aws configure set aws_access_key_id "$AWS_ACCESS_KEY_ID"
+          aws configure set aws_secret_access_key "$AWS_SECRET_ACCESS_KEY"    
+          aws configure set default.region "$AWS_REGION"
+
+
+      # ✅ Verify AWS
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # ✅ Setup Terraform
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Verify Terraform Version
+        run: terraform --version
+
+      # ✅ Init with env-based state
+      - name: Terraform Init
+        run: |
+          terraform init -backend-config="env/${TARGET_BRANCH}/backend.hcl" -reconfigure
+
+      # ✅ Validate
+      - name: Terraform Validate
+        run: terraform validate
+
+      # - name: rm
+      #   run: terraform state rm module.batch.aws_batch_compute_environment.zip_worker
+
+
+      # ✅ Plan
+      # - name: Terraform unlock
+      #   run: terraform force-unlock -force 135bf5d3-b86f-a63a-0fef-31adeabd158b
+
+      - name: Terraform Apply
+        run: terraform apply -var-file="env/${TARGET_BRANCH}/terraform.tfvars" -auto-approve 
+      
+      # - name: Terraform Apply
+      #   run: terraform destroy -refresh=false -var-file="env/${TARGET_BRANCH}/terraform.tfvars" -auto-approve 

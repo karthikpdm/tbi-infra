@@ -1,0 +1,1 @@
+{"resourceType":"datasource","dataSourceId":"tbi_caseeventlogtemp_datasource_dev","name":"tbi_caseeventlogtemp_datasource_dev","type":"ATHENA","dataSourceParameters":{"athenaParameters":{"workGroup":"tbi_dems_athena_workgroup_dev"}},"sslProperties":{"disableSsl":false}}

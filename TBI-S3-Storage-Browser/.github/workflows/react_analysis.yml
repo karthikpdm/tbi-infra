@@ -1,0 +1,69 @@
+# name: React Code Quality & SAST Scan
+
+# on:
+#   push:
+#     branches: [ "dev", "main" ]
+#   pull_request:
+#     branches: [ "main" ]
+
+# jobs:
+#   react-analysis:
+#     name: Lint & SAST Scan
+#     runs-on: ubuntu-latest
+
+#     steps:
+#       - name: Checkout Code
+#         uses: actions/checkout@v4
+
+#       #################################################
+#       # 1. ENVIRONMENT SETUP
+#       #################################################
+#       - name: Setup NodeJS Runtime
+#         uses: actions/setup-node@v4
+#         with:
+#           node-version: '24'
+#           cache: 'npm'
+
+#       - name: Install Application Dependencies
+#         run: npm ci
+
+#       #################################################
+#       # 2. CODE QUALITY SCANNING & REPORTING (ESLint)
+#       #################################################
+#       - name: Scan & Print Code Quality Findings
+#         # --format stylish clearly prints all findings grouped by file name
+#         # || true guarantees the pipeline continues running the next tasks
+#         run: npm run lint -- --format stylish || true
+
+#       - name: Generate Visual HTML Quality Report
+#         # Compiles every single syntax/type error into a readable standalone HTML sheet
+#         run: npm run lint -- --format html --output-file eslint-report.html || true
+
+#       - name: Upload Quality Report to GitHub Artifacts
+#         uses: actions/upload-artifact@v4
+#         with:
+#           name: eslint-quality-report
+#           path: eslint-report.html
+#           retention-days: 7
+
+#       #################################################
+#       # 3. APPLICATION SAST SECURITY SCAN (Semgrep)
+#       #################################################
+#       - name: Install Semgrep Engine
+#         run: pip3 install semgrep
+
+#       - name: Run React SAST Rule Suite
+#         # Scans your TypeScript/React logic paths using official open-source rulesets
+#         run: |
+#           semgrep scan \
+#             --config "p/react" \
+#             --config "p/javascript" \
+#             --error \
+#             --output semgrep-results.json || true
+
+#       - name: Upload Security Findings to GitHub Artifacts
+#         uses: actions/upload-artifact@v4
+#         with:
+#           name: semgrep-security-report
+#           path: semgrep-results.json
+#           retention-days: 7

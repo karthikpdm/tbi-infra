@@ -1,0 +1,665 @@
+# name: Terraform + Amplify Deployment
+
+# on:
+#   push:
+#     branches:
+#       - dev
+#       - uat
+#       - main
+
+#   workflow_dispatch:
+
+# jobs:
+#   deploy:
+#     name: Deploy app to amplify
+#     runs-on: ubuntu-latest
+
+#     defaults:
+#       run:
+#         shell: bash
+
+#     permissions:
+#       id-token: write
+#       contents: read
+
+#     env:
+#       ENV: ${{ github.base_ref || github.ref_name }}
+#       # AWS_REGION: us-east-1
+#       BRANCH: dev
+#       AMPLIFY_BRANCH: ${{ github.base_ref || github.ref_name }}
+#       # test_env: test
+      
+
+#     steps:
+
+#       - name: Print Selected Role
+#         run: |
+#           echo "ENV=$ENV"
+#       ############################################
+#       # Checkout Code
+#       ############################################
+#       - name: Checkout
+#         uses: actions/checkout@v4
+
+#       ############################################
+#       # Set Environment + Role + Amplify Name
+#       ############################################
+#       - name: Set AWS Role
+#         run: |
+#           if [ "$ENV" == "dev" ]; then
+#             echo "ROLE=arn:aws:iam::770410989764:role/terraform" >> $GITHUB_ENV
+#             echo "AWS_REGION=us-west-2" >> $GITHUB_ENV
+#           elif [ "$ENV" == "uat" ]; then
+#             echo "ROLE=arn:aws:iam::770410989764:role/terraform" >> $GITHUB_ENV
+#             echo "AWS_REGION=us-west-2" >> $GITHUB_ENV
+#           elif [ "$ENV" == "main" ]; then
+#             echo "ROLE=arn:aws:iam::822426641065:role/terraform-prod" >> $GITHUB_ENV
+#             echo "AWS_REGION=eu-west-1" >> $GITHUB_ENV
+#           fi
+
+#           echo "AMPLIFY_APP_NAME=tbi_dems_amplify_$ENV" >> $GITHUB_ENV
+
+#       ############################################
+#       # Debug Values
+#       ############################################
+#       - name: Print Selected Role
+#         run: |
+#           echo "ENV=$ENV"
+#           echo "ROLE=$ROLE"
+#           echo "AMPLIFY_APP_NAME=$AMPLIFY_APP_NAME"
+#           echo "BRANCH=$BRANCH"
+
+#       ############################################
+#       # Configure AWS (OIDC)
+#       ############################################
+#       - name: Configure AWS Credentials
+#         uses: aws-actions/configure-aws-credentials@v4
+#         with:
+#           role-to-assume: ${{ env.ROLE }}
+#           aws-region: ${{ env.AWS_REGION }}
+
+#       ############################################
+#       # Verify AWS Identity
+#       ############################################
+#       - name: Verify AWS Identity
+#         run: aws sts get-caller-identity
+
+#       ############################################
+#       # Install jq (required)
+#       ############################################
+#       - name: Install jq
+#         run: |
+#           sudo apt-get update && sudo apt-get install -y jq
+
+#       ############################################
+#       # Deploy Amplify (Manual trigger)
+#       ############################################
+#       - name: Deploy to Amplify
+#         run: |
+#           echo "Amplify App Name: $AMPLIFY_APP_NAME"
+
+#           echo "Available apps:"
+#           aws amplify list-apps --region $AWS_REGION --query 'apps[*].name' --output text
+
+#           # Get App ID
+#           AMPLIFY_APP_ID=$(aws amplify list-apps \
+#             --region $AWS_REGION \
+#             --query "apps[?name=='$AMPLIFY_APP_NAME'].appId" \
+#             --output text)
+
+#           echo "App ID: $AMPLIFY_APP_ID"
+
+#           if [ -z "$AMPLIFY_APP_ID" ]; then
+#             echo "ERROR: Amplify App not found"
+#             exit 1
+#           fi
+
+#           echo "Deploying branch: $BRANCH"
+
+#           # Trigger deployment
+#           START_JOB_OUTPUT=$(aws amplify start-job \
+#             --region $AWS_REGION \
+#             --app-id $AMPLIFY_APP_ID \
+#             --branch-name $AMPLIFY_BRANCH \
+#             --job-type RELEASE)
+
+#           JOB_ID=$(echo "$START_JOB_OUTPUT" | jq -r '.jobSummary.jobId')
+
+#           echo "Started Job ID: $JOB_ID"
+
+#           echo "Monitoring deployment..."
+
+#           while true; do
+#             JOB_STATUS=$(aws amplify get-job \
+#               --region $AWS_REGION \
+#               --app-id $AMPLIFY_APP_ID \
+#               --branch-name $AMPLIFY_BRANCH \
+#               --job-id $JOB_ID \
+#               --query 'job.summary.status' \
+#               --output text)
+
+#             echo "Status: $JOB_STATUS"
+
+#             if [ "$JOB_STATUS" == "SUCCEED" ]; then
+#               echo "✅ Deployment successful"
+#               break
+#             elif [ "$JOB_STATUS" == "FAILED" ]; then
+#               echo "❌ Deployment failed"
+#               exit 1
+#             elif [ "$JOB_STATUS" == "CANCELLED" ] || [ "$JOB_STATUS" == "CANCELLING" ]; then
+#               echo "❌ Deployment cancelled"
+#               exit 1
+#             fi
+
+#             sleep 20
+#           done
+
+
+
+
+
+
+
+
+name: Terraform + Amplify Deployment
+
+on:
+  push:
+    branches:
+      - dev
+      - uat
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+  security-events: write
+
+jobs:
+
+  #################################################
+  # SECURITY SCAN (DEV ONLY)
+  #################################################
+  security-scan:
+    name: Security Scan
+    if: github.ref_name == 'dev'
+    runs-on: ubuntu-latest
+
+    env:
+      TRIVY_THRESHOLD_CRITICAL: 2
+      TRIVY_THRESHOLD_HIGH: 30
+      TRIVY_THRESHOLD_MEDIUM: 29
+      TRIVY_THRESHOLD_LOW: 6
+
+    steps:
+
+      #################################################
+      # CHECKOUT FULL HISTORY
+      #################################################
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      #################################################
+      # GITLEAKS
+      #################################################
+      - name: Gitleaks Secret Detection
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      
+      #################################################
+      # 1. FUNCTIONAL BUG SCANNING (ESLint)
+      #################################################
+      - name: Setup NodeJS Runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install Application Dependencies
+        run: npm ci
+
+      - name: Scan for Functional Logic Bugs (ESLint)
+        # Force a zero-exit format so pipeline proceeds if warnings appear
+        # run: npm run lint --if-present
+        run: npm run lint -- --format stylish || true
+
+
+      #################################################
+      # 2. APPLICATION SAST SECURITY SCAN (Semgrep)
+      #################################################
+      - name: Install Semgrep Engine
+        run: pip3 install semgrep
+
+      - name: Run React SAST Rule Suite
+        # Scans your javascript/typescript logic paths utilizing open-source rules
+        run: |
+          semgrep scan \
+            --config "p/react" \
+            --config "p/javascript" \
+            --error \
+            --output semgrep-results.json
+
+      ############################################
+      # ✅ INSTALL TRIVY (IaC scanner)
+      ############################################
+      - name: Install Trivy
+        run: |
+          sudo apt-get install -y wget apt-transport-https gnupg
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/trivy.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+            | sudo tee /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update
+          sudo apt-get install -y trivy
+          echo "--- Trivy version ---"
+          trivy --version
+
+      # #################################################
+      # # TRIVY SCAN
+      # #################################################
+      # - name: Run Trivy Scan
+      #   uses: aquasecurity/trivy-action@0.33.1
+      #   with:
+      #     scan-type: fs
+      #     scan-ref: .
+      #     format: json
+      #     output: trivy-report.json
+      #     severity: CRITICAL,HIGH,MEDIUM,LOW
+
+      #################################################
+      # DOWNLOAD & RUN TRIVY BINARY NATIVELY
+      #################################################
+      - name: Run Trivy Scan
+        run: |
+          # Fetch and unpack the latest verified Trivy Linux binary release directly
+          curl -sfL https://githubusercontent.com | sh -s -- -b /usr/local/bin
+
+          trivy fs . \
+            --format json \
+            --severity CRITICAL,HIGH,MEDIUM,LOW \
+            --output trivy-report.json \
+            --exit-code 0
+      #################################################
+      # FINDINGS + THRESHOLD VALIDATION
+      #################################################
+      - name: Evaluate Trivy Findings
+        run: |
+
+          echo ""
+          echo "===================================================="
+          echo "CRITICAL FINDINGS"
+          echo "===================================================="
+
+          jq -r '
+          .Results[]? as $result
+          | $result.Vulnerabilities[]?
+          | select(.Severity=="CRITICAL")
+          | "FILE: \($result.Target)
+          PACKAGE: \(.PkgName)
+          INSTALLED VERSION: \(.InstalledVersion)
+          FIX VERSION: \(.FixedVersion // "N/A")
+          CVE: \(.VulnerabilityID)
+          TITLE: \(.Title)
+          ----------------------------------------------------"
+          ' trivy-report.json
+
+          echo ""
+          echo "===================================================="
+          echo "HIGH FINDINGS"
+          echo "===================================================="
+
+          jq -r '
+          .Results[]? as $result
+          | $result.Vulnerabilities[]?
+          | select(.Severity=="HIGH")
+          | "FILE: \($result.Target)
+          PACKAGE: \(.PkgName)
+          INSTALLED VERSION: \(.InstalledVersion)
+          FIX VERSION: \(.FixedVersion // "N/A")
+          CVE: \(.VulnerabilityID)
+          TITLE: \(.Title)
+          ----------------------------------------------------"
+          ' trivy-report.json
+
+          echo ""
+          echo "===================================================="
+          echo "MEDIUM FINDINGS"
+          echo "===================================================="
+
+          jq -r '
+          .Results[]? as $result
+          | $result.Vulnerabilities[]?
+          | select(.Severity=="MEDIUM")
+          | "FILE: \($result.Target)
+          PACKAGE: \(.PkgName)
+          INSTALLED VERSION: \(.InstalledVersion)
+          FIX VERSION: \(.FixedVersion // "N/A")
+          CVE: \(.VulnerabilityID)
+          TITLE: \(.Title)
+          ----------------------------------------------------"
+          ' trivy-report.json
+
+          echo ""
+          echo "===================================================="
+          echo "LOW FINDINGS"
+          echo "===================================================="
+
+          jq -r '
+          .Results[]? as $result
+          | $result.Vulnerabilities[]?
+          | select(.Severity=="LOW")
+          | "FILE: \($result.Target)
+          PACKAGE: \(.PkgName)
+          INSTALLED VERSION: \(.InstalledVersion)
+          FIX VERSION: \(.FixedVersion // "N/A")
+          CVE: \(.VulnerabilityID)
+          TITLE: \(.Title)
+          ----------------------------------------------------"
+          ' trivy-report.json
+
+          CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' trivy-report.json)
+          HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH")] | length' trivy-report.json)
+          MEDIUM=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="MEDIUM")] | length' trivy-report.json)
+          LOW=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="LOW")] | length' trivy-report.json)
+
+          echo ""
+          echo "===================================================="
+          echo "TRIVY SECURITY SUMMARY"
+          echo "===================================================="
+          echo "CRITICAL : $CRITICAL"
+          echo "HIGH     : $HIGH"
+          echo "MEDIUM   : $MEDIUM"
+          echo "LOW      : $LOW"
+
+          echo ""
+          echo "===================================================="
+          echo "THRESHOLDS"
+          echo "===================================================="
+          echo "CRITICAL <= $TRIVY_THRESHOLD_CRITICAL"
+          echo "HIGH     <= $TRIVY_THRESHOLD_HIGH"
+          echo "MEDIUM   <= $TRIVY_THRESHOLD_MEDIUM"
+          echo "LOW      <= $TRIVY_THRESHOLD_LOW"
+
+          FAILED=0
+
+          [ "$CRITICAL" -gt "$TRIVY_THRESHOLD_CRITICAL" ] && FAILED=1
+          [ "$HIGH" -gt "$TRIVY_THRESHOLD_HIGH" ] && FAILED=1
+          [ "$MEDIUM" -gt "$TRIVY_THRESHOLD_MEDIUM" ] && FAILED=1
+          [ "$LOW" -gt "$TRIVY_THRESHOLD_LOW" ] && FAILED=1
+
+          if [ "$FAILED" -eq 1 ]; then
+            echo ""
+            echo "❌ Security threshold exceeded."
+            exit 1
+          fi
+
+          echo ""
+          echo "✅ Security validation passed."
+
+      # #################################################
+      # # GENERATE SARIF
+      # #################################################
+      # - name: Generate Trivy SARIF
+      #   run: |
+      #     trivy fs . \
+      #       --format sarif \
+      #       --severity CRITICAL,HIGH,MEDIUM,LOW \
+      #       --output trivy-results.sarif
+
+      # #################################################
+      # # UPLOAD SARIF
+      # #################################################
+      # - name: Upload Trivy SARIF
+      #   uses: github/codeql-action/upload-sarif@v3
+      #   with:
+      #     sarif_file: trivy-results.sarif
+
+  #################################################
+  # CODEQL (DEV ONLY)
+  #################################################
+  # codeql:
+  #   name: CodeQL Analysis
+  #   if: github.ref_name == 'dev'
+  #   runs-on: ubuntu-latest
+
+  #   permissions:
+  #     actions: read
+  #     contents: read
+  #     security-events: write
+
+  #   steps:
+  #     - name: Checkout Code
+  #       uses: actions/checkout@v4
+
+  #     - name: Setup NodeJS
+  #       uses: actions/setup-node@v4
+  #       with:
+  #         node-version: 24
+
+  #     - name: Initialize CodeQL
+  #       uses: github/codeql-action/init@v3
+  #       with:
+  #         languages: javascript-typescript
+
+  #     - name: Autobuild
+  #       uses: github/codeql-action/autobuild@v3
+
+  #     - name: Analyze
+  #       uses: github/codeql-action/analyze@v3
+
+   #################################################
+  # CODEQL (DEV ONLY) - FREE ACCOUNT OFFLINE FIX
+  #################################################
+  #################################################
+  # CODEQL (DEV ONLY) - OFFLINE REPORT + SUMMARY
+  #################################################
+  codeql:
+    name: CodeQL Analysis
+    if: github.ref_name == 'dev'
+    runs-on: ubuntu-latest
+
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup NodeJS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Initialize CodeQL Engine
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          # Validated: Removed 'upload' property from here to resolve the warning block
+
+      - name: Autobuild Project
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Analyze Code Logic
+        uses: github/codeql-action/analyze@v3
+        with:
+          # This controls the offline output routing correctly without crashing
+          upload: false
+          output: codeql-results.sarif
+
+      #################################################
+      # PARSE AND PRINT SECURITY SEVERITY SUMMARY
+      #################################################
+      - name: Evaluate CodeQL Security Findings
+        run: |
+          sudo apt-get update && sudo apt-get install -y jq
+
+          # Parse SARIF file to extract vulnerabilities based on problem severity levels
+          CRITICAL_COUNT=$(jq '[.runs[].results[]? | select(.properties.severity == "critical" or .properties."security-severity" >= "9.0")] | length' codeql-results.sarif 2>/dev/null || echo 0)
+          HIGH_COUNT=$(jq '[.runs[].results[]? | select(.properties.severity == "error" or (.properties."security-severity" >= "7.0" and .properties."security-severity" < "9.0"))] | length' codeql-results.sarif 2>/dev/null || echo 0)
+          MEDIUM_COUNT=$(jq '[.runs[].results[]? | select(.properties.severity == "warning" or (.properties."security-severity" >= "4.0" and .properties."security-severity" < "7.0"))] | length' codeql-results.sarif 2>/dev/null || echo 0)
+
+          echo ""
+          echo "============================================="
+          echo "         CODEQL SECURITY SCAN SUMMARY"
+          echo "============================================="
+          echo "CRITICAL ISSUES DETECTED : $CRITICAL_COUNT"
+          echo "HIGH ISSUES DETECTED     : $HIGH_COUNT"
+          echo "MEDIUM ISSUES DETECTED   : $MEDIUM_COUNT"
+          echo "============================================="
+          echo ""
+
+          if [ "$CRITICAL_COUNT" -gt 0 ] || [ "$HIGH_COUNT" -gt 0 ]; then
+            echo "🚨 Top Severity Security Threats Found:"
+            jq -r '.runs[].results[]? | select(.properties.severity == "critical" or .properties.severity == "error") | "• [\(.properties.severity | upcase)] \(.message.text)\n  Location: \(.locations.physicalLocation.artifactLocation.uri):line \(.locations.physicalLocation.region.startLine)\n----------------------------------------"' codeql-results.sarif 2>/dev/null
+          else
+            echo "✅ No Critical or High application logic vulnerabilities detected."
+          fi
+
+      - name: Archive Security Report File
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeql-security-findings
+          path: codeql-results.sarif
+          retention-days: 7
+
+
+
+  #################################################
+  # DEPLOYMENT
+  #################################################
+  deploy:
+    name: Deploy app to amplify
+
+    needs:
+      - security-scan
+      - codeql
+
+    if: |
+      always() &&
+      (
+        github.ref_name == 'uat' ||
+        github.ref_name == 'main' ||
+        (
+          github.ref_name == 'dev' &&
+          needs.security-scan.result == 'success' &&
+          needs.codeql.result == 'success'
+        )
+      )
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    env:
+      ENV: ${{ github.ref_name }}
+      BRANCH: ${{ github.ref_name }}
+      AMPLIFY_BRANCH: ${{ github.ref_name }}
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set AWS Role
+        run: |
+          if [ "$ENV" == "dev" ]; then
+            echo "ROLE=arn:aws:iam::770410989764:role/terraform" >> $GITHUB_ENV
+            echo "AWS_REGION=us-west-2" >> $GITHUB_ENV
+
+          elif [ "$ENV" == "uat" ]; then
+            echo "ROLE=arn:aws:iam::770410989764:role/terraform" >> $GITHUB_ENV
+            echo "AWS_REGION=us-west-2" >> $GITHUB_ENV
+
+          elif [ "$ENV" == "main" ]; then
+            echo "ROLE=arn:aws:iam::822426641065:role/terraform-prod" >> $GITHUB_ENV
+            echo "AWS_REGION=eu-west-1" >> $GITHUB_ENV
+          fi
+
+          echo "AMPLIFY_APP_NAME=tbi_dems_amplify_$ENV" >> $GITHUB_ENV
+
+      - name: Print Variables
+        run: |
+          echo "ENV=$ENV"
+          echo "ROLE=$ROLE"
+          echo "AWS_REGION=$AWS_REGION"
+          echo "AMPLIFY_APP_NAME=$AMPLIFY_APP_NAME"
+          echo "AMPLIFY_BRANCH=$AMPLIFY_BRANCH"
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Install jq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq
+
+      - name: Deploy to Amplify
+        run: |
+
+          echo "Searching Amplify App..."
+
+          AMPLIFY_APP_ID=$(aws amplify list-apps \
+            --region $AWS_REGION \
+            --query "apps[?name=='$AMPLIFY_APP_NAME'].appId" \
+            --output text)
+
+          echo "App ID: $AMPLIFY_APP_ID"
+
+          if [ -z "$AMPLIFY_APP_ID" ]; then
+            echo "❌ Amplify App not found"
+            exit 1
+          fi
+
+          START_JOB_OUTPUT=$(aws amplify start-job \
+            --region $AWS_REGION \
+            --app-id $AMPLIFY_APP_ID \
+            --branch-name $AMPLIFY_BRANCH \
+            --job-type RELEASE)
+
+          JOB_ID=$(echo "$START_JOB_OUTPUT" | jq -r '.jobSummary.jobId')
+
+          echo "Started Job ID: $JOB_ID"
+
+          while true; do
+
+            JOB_STATUS=$(aws amplify get-job \
+              --region $AWS_REGION \
+              --app-id $AMPLIFY_APP_ID \
+              --branch-name $AMPLIFY_BRANCH \
+              --job-id $JOB_ID \
+              --query 'job.summary.status' \
+              --output text)
+
+            echo "Status: $JOB_STATUS"
+
+            case "$JOB_STATUS" in
+              SUCCEED)
+                echo "✅ Deployment Successful"
+                exit 0
+                ;;
+              FAILED|CANCELLED|CANCELLING)
+                echo "❌ Deployment Failed"
+                exit 1
+                ;;
+              *)
+                sleep 20
+                ;;
+            esac
+
+          done

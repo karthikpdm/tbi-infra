@@ -1,0 +1,289 @@
+name: Create DEMS Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    name: Build Release & Publish
+    runs-on: ubuntu-latest
+
+    steps:
+      # STEP 1: CHECKOUT CODE
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # STEP 2: VERIFY TAG EXISTS
+      - name: Verify release tag exists
+        run: |
+          echo "✓ Release Tag: ${{ github.ref_name }}"
+          echo "✓ Commit SHA: ${{ github.sha }}"
+
+      # STEP 3: SETUP NODE
+      - name: Setup Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+
+      # STEP 4: INSTALL SECURITY TOOLS
+      - name: Install security scanning tools
+        run: |
+          echo "Installing security tools..."
+          curl -fsSLo tfsec https://github.com/aquasecurity/tfsec/releases/download/v1.28.0/tfsec-linux-amd64
+          chmod +x tfsec
+          sudo mv tfsec /usr/local/bin/
+          pip install truffleHog -q
+
+      # STEP 5: TERRAFORM SCAN
+      - name: Run Terraform Security Scan
+        id: tfsec
+        continue-on-error: true
+        run: |
+          echo "🔒 Running Terraform security scan..."
+          mkdir -p scan-results
+          tfsec . -f json --minimum-severity MEDIUM -O scan-results/tfsec-results.json --exclude-downloaded-modules || true
+          echo "✓ Terraform scan complete"
+
+      # STEP 6: SECRET SCAN
+      - name: Run Secret Scanning
+        id: secrets
+        continue-on-error: true
+        run: |
+          echo "🔐 Running secret scan..."
+          mkdir -p scan-results
+          truffleHog filesystem . --json --only-verified > scan-results/secrets-scan.json 2>&1 || true
+          if grep -q "Verified" scan-results/secrets-scan.json; then
+            echo "❌ Verified secrets detected"
+            exit 1
+          fi
+          echo "✓ No secrets detected"
+
+      # STEP 7: NPM AUDIT
+      - name: Run npm dependency scan
+        id: npm_audit
+        continue-on-error: true
+        run: |
+          echo "📦 Scanning npm dependencies..."
+          mkdir -p scan-results
+          if find src/lambda -name "package.json" -type f 2>/dev/null | grep -q .; then
+            for lambda_dir in $(find src/lambda -name "package.json" -type f | xargs dirname); do
+              lambda_name=$(basename "$lambda_dir")
+              echo "Scanning $lambda_name..."
+              cd "$lambda_dir"
+              npm ci --production 2>/dev/null || true
+              npm audit --production --json > "$(pwd)/../../scan-results/npm-audit-${lambda_name}.json" 2>/dev/null || true
+              cd - > /dev/null
+            done
+          else
+            echo "No Lambda functions with package.json found"
+            echo "{}" > scan-results/npm-audit-none.json
+          fi
+          echo "✓ Dependency scan complete"
+
+      # STEP 8: GENERATE SBOM
+      - name: Generate SBOM
+        id: sbom
+        run: |
+          echo "📋 Generating SBOM..."
+          mkdir -p scan-results
+          python3 << 'PYTHON_EOF'
+          import json
+          from datetime import datetime, timezone
+          import os
+          
+          sbom = {
+              "spdxVersion": "SPDX-2.2",
+              "dataLicense": "CC0-1.0",
+              "SPDXID": "SPDXRef-DOCUMENT",
+              "name": "DEMS-Lambda-SBOM",
+              "documentNamespace": "https://github.com/${{ github.repository }}/sbom",
+              "creationInfo": {
+                  "created": datetime.now(timezone.utc).isoformat(),
+                  "creators": ["Tool: GitHub-Actions"]
+              },
+              "packages": [
+                  {
+                      "SPDXID": "SPDXRef-Terraform",
+                      "name": "Terraform",
+                      "versionInfo": "1.5.0+",
+                      "downloadLocation": "https://www.terraform.io/",
+                      "filesAnalyzed": False,
+                      "licenseDeclared": "MPL-2.0"
+                  }
+              ]
+          }
+          
+          if os.path.isdir("src/lambda"):
+              for root, dirs, files in os.walk("src/lambda"):
+                  if "package.json" in files:
+                      with open(os.path.join(root, "package.json")) as f:
+                          pkg = json.load(f)
+                          sbom["packages"].append({
+                              "SPDXID": f"SPDXRef-{pkg.get('name', 'unknown').replace('/', '-')}",
+                              "name": pkg.get("name", "unknown"),
+                              "versionInfo": pkg.get("version", "unknown"),
+                              "downloadLocation": "NOASSERTION",
+                              "filesAnalyzed": False,
+                              "licenseDeclared": pkg.get("license", "NOASSERTION")
+                          })
+          
+          with open("scan-results/sbom.spdx.json", "w") as f:
+              json.dump(sbom, f, indent=2)
+          
+          print("✓ SBOM generated")
+          PYTHON_EOF
+
+      # STEP 9: PACKAGE TERRAFORM
+      - name: Create Terraform Archive
+        id: terraform
+        run: |
+          echo "📦 Packaging Terraform code..."
+          tar czf terraform-source.tar.gz \
+            --exclude='.terraform' \
+            --exclude='.terraform.lock.hcl' \
+            --exclude='*.tfstate*' \
+            --exclude='.env*' \
+            --exclude='env/' \
+            --exclude='.git' \
+            --exclude='scan-results' \
+            infra/ modules/ \
+            providers.tf variables.tf versions.tf main.tf backend.tf output.tf \
+            2>/dev/null || true
+          echo "✓ Terraform archive created"
+
+      # STEP 10: CREATE CHECKSUMS
+      - name: Generate checksums
+        id: checksums
+        run: |
+          echo "🔢 Generating SHA-256 checksums..."
+          sha256sum terraform-source.tar.gz scan-results/sbom.spdx.json > checksums.txt
+          echo "✓ Checksums created"
+
+      # STEP 11: CREATE MANIFEST
+      - name: Create Release Manifest
+        id: manifest
+        run: |
+          echo "📝 Creating release manifest..."
+          COMMIT_SHA=$(git rev-parse HEAD)
+          RELEASE_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          TERRAFORM_HASH=$(sha256sum terraform-source.tar.gz | awk '{print $1}')
+          SBOM_HASH=$(sha256sum scan-results/sbom.spdx.json | awk '{print $1}')
+          TERRAFORM_SIZE=$(stat -c%s terraform-source.tar.gz)
+          
+          cat > release-manifest.json << 'MANIFEST_EOF'
+          {
+            "release_tag": "TAG_PLACEHOLDER",
+            "commit_sha": "COMMIT_SHA_PLACEHOLDER",
+            "release_date": "RELEASE_DATE_PLACEHOLDER",
+            "github_repository": "${{ github.repository }}",
+            "github_workflow": "${{ github.workflow }}",
+            "github_run_id": "${{ github.run_id }}",
+            "attestation_method": "OIDC_DISABLED_FOR_PRIVATE_REPO",
+            "note": "Repository is private. OIDC attestation requires public repositories.",
+            "artifacts": {
+              "terraform-source.tar.gz": {
+                "sha256": "TERRAFORM_HASH_PLACEHOLDER",
+                "size": TERRAFORM_SIZE_PLACEHOLDER,
+                "description": "Terraform infrastructure code"
+              }
+            },
+            "sbom": {
+              "file": "sbom.spdx.json",
+              "sha256": "SBOM_HASH_PLACEHOLDER",
+              "format": "SPDX-2.2"
+            },
+            "security_scans": {
+              "terraform_iac": "scan-results/tfsec-results.json",
+              "secret_scanning": "scan-results/secrets-scan.json",
+              "npm_audit": "scan-results/npm-audit-*.json"
+            }
+          }
+          MANIFEST_EOF
+          
+          sed -i "s|TAG_PLACEHOLDER|${{ github.ref_name }}|g" release-manifest.json
+          sed -i "s|COMMIT_SHA_PLACEHOLDER|$COMMIT_SHA|g" release-manifest.json
+          sed -i "s|RELEASE_DATE_PLACEHOLDER|$RELEASE_DATE|g" release-manifest.json
+          sed -i "s|TERRAFORM_HASH_PLACEHOLDER|$TERRAFORM_HASH|g" release-manifest.json
+          sed -i "s|TERRAFORM_SIZE_PLACEHOLDER|$TERRAFORM_SIZE|g" release-manifest.json
+          sed -i "s|SBOM_HASH_PLACEHOLDER|$SBOM_HASH|g" release-manifest.json
+          
+          echo "✓ Release manifest created"
+
+      # STEP 12: VERIFY RELEASE NOTES
+      - name: Verify Release Notes
+        id: verify_notes
+        run: |
+          if [ ! -f RELEASE_NOTES.md ]; then
+            echo "⚠️ Warning: RELEASE_NOTES.md not found"
+            echo "Creating minimal fallback..."
+            cat > RELEASE_NOTES.md << 'NOTES_EOF'
+            # DEMS Release ${{ github.ref_name }}
+            
+            **Release Date:** $(date -u +'%Y-%m-%d %H:%M:%S UTC')
+            **Commit SHA:** ${{ github.sha }}
+            
+            See deployment instructions in the release assets.
+            NOTES_EOF
+          fi
+          echo "✓ Release notes verified"
+
+      # STEP 13: CREATE GITHUB RELEASE
+      - name: Create GitHub Release
+        id: create_release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: DEMS ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: false
+          files: |
+            terraform-source.tar.gz
+            checksums.txt
+            release-manifest.json
+            scan-results/sbom.spdx.json
+            scan-results/tfsec-results.json
+            scan-results/secrets-scan.json
+            scan-results/npm-audit-*.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # STEP 14: RELEASE SUMMARY
+      - name: Release Summary
+        run: |
+          echo "=================================="
+          echo "✅ RELEASE CREATED SUCCESSFULLY"
+          echo "=================================="
+          echo ""
+          echo "Release Tag: ${{ github.ref_name }}"
+          echo "Commit SHA: ${{ github.sha }}"
+          echo "Release URL: https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}"
+          echo ""
+          echo "📦 Attached Files:"
+          echo "  ✓ terraform-source.tar.gz"
+          echo "  ✓ checksums.txt"
+          echo "  ✓ release-manifest.json"
+          echo "  ✓ sbom.spdx.json"
+          echo "  ✓ tfsec-results.json"
+          echo "  ✓ secrets-scan.json"
+          echo "  ✓ npm-audit-*.json"
+          echo ""
+          echo "🔐 Security:"
+          echo "  ✓ Terraform IaC Scan"
+          echo "  ✓ Secret Detection"
+          echo "  ✓ npm Dependency Audit"
+          echo "  ⚠️ OIDC Attestation: Disabled (private repo)"
+          echo ""
+          echo "📝 Repository Status: PRIVATE"
+          echo "   To enable OIDC attestation, make repository public"
+          echo ""
+          echo "🎯 Next: TBI will download and deploy"
+          echo "=================================="

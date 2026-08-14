@@ -1,0 +1,73 @@
+version: 1
+frontend:
+  phases:
+    preBuild:
+      commands:
+        - npm ci
+        - echo "Generating amplify_outputs.json"
+        - export BRANCH_SUBDOMAIN=$(echo "$AWS_BRANCH" | sed 's#[/_.]#-#g' | tr '[:upper:]' '[:lower:]')
+        - export DEFAULT_APP_URL="https://$BRANCH_SUBDOMAIN.$AWS_APP_ID.amplifyapp.com"
+        - echo "AWS_BRANCH=$AWS_BRANCH"
+        - echo "AWS_APP_ID=$AWS_APP_ID"
+        - echo "DEFAULT_APP_URL=$DEFAULT_APP_URL"
+        - |
+          cat > amplify_outputs.json <<'EOF'
+          {
+            "auth": {
+              "user_pool_id": "__USER_POOL_ID__",
+              "aws_region": "__REGION__",
+              "user_pool_client_id": "__USER_POOL_CLIENT_ID__",
+              "identity_pool_id": "__IDENTITY_POOL_ID__",
+              "mfa_methods": [],
+              "standard_required_attributes": ["email"],
+              "username_attributes": ["email"],
+              "user_verification_types": ["email"],
+              "groups": [{"DEM-Agent": {"precedence": 0}}],
+              "mfa_configuration": "NONE",
+              "password_policy": {
+                "min_length": 8,
+                "require_lowercase": true,
+                "require_numbers": true,
+                "require_symbols": true,
+                "require_uppercase": true
+              },
+              "oauth": {
+                "identity_providers": [],
+                "redirect_sign_in_uri": ["AMPLIFY_URL_PLACEHOLDER/personal"],
+                "redirect_sign_out_uri": ["AMPLIFY_URL_PLACEHOLDER/login"],
+                "response_type": "code",
+                "scopes": ["phone","email","openid","profile","aws.cognito.signin.user.admin"],
+                "domain": "__COGNITO_DOMAIN__"
+              },
+              "unauthenticated_identities_enabled": true
+            },
+            "storage": {
+              "aws_region": "__REGION__",
+              "bucket_name": "__BUCKET_NAME__",
+              "buckets": [{
+                "name": "myStorageBucket",
+                "bucket_name": "__BUCKET_NAME__",
+                "aws_region": "__REGION__",
+                "paths": {
+                  "public/*": {
+                    "guest": ["get","list","write"],
+                    "authenticated": ["get","list","write","delete"]
+                  }
+                }
+              }]
+            },
+            "version": "1.3"
+          }
+          EOF
+          sed -i "s|AMPLIFY_URL_PLACEHOLDER|$DEFAULT_APP_URL|g" amplify_outputs.json
+        - cat amplify_outputs.json
+    build:
+      commands:
+        - npm run build
+  artifacts:
+    baseDirectory: dist
+    files:
+      - '**/*'
+  cache:
+    paths:
+      - .npm/**/*

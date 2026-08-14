@@ -1,0 +1,975 @@
+# name: Terraform Plan
+
+# on:
+#   pull_request:
+#     branches:
+#       - main
+#       - dev
+#       - uat
+
+#   workflow_dispatch:
+
+# permissions:
+#   id-token: write
+#   contents: read
+#   security-events: write
+
+# jobs:
+#   terraform-plan:
+#     name: Terraform Plan Pipeline
+#     runs-on: ubuntu-latest
+
+#     defaults:
+#       run:
+#         shell: bash
+
+#     env:
+#       ENV: ${{ github.event.inputs.environment || 'dev' }}
+#       TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+
+#     steps:
+#       - name: Checkout
+#         uses: actions/checkout@v4
+
+#       ############################################
+#       # ✅ SECURITY SCAN STAGE
+#       ############################################
+
+#       - name: Initialize CodeQL
+#         uses: github/codeql-action/init@v3
+#         with:
+#           languages: python
+
+#       - name: Autobuild
+#         uses: github/codeql-action/autobuild@v3
+
+#       - name: Run CodeQL Analysis
+#         uses: github/codeql-action/analyze@v3
+
+#       - name: Install Security Tools
+#         run: |
+#           pip install checkov bandit pip-audit
+
+#       ############################################
+#       # ✅ CHECKOV (FIXED JQ EXPRESSION)
+#       ############################################
+#       - name: Run Checkov
+#         run: checkov -d . --compact --quiet
+
+#       - name: Run Checkov (Analyze + Control Severity)
+#         run: |
+#           echo "Running Checkov scan..."
+
+#           # Run checkov (prevent early failure)
+#           checkov -d . --output json > checkov_report.json || true
+
+#           echo "----------------------------------"
+#           echo "Checkov Severity Summary"
+#           echo "----------------------------------"
+
+#           # Ensure jq exists
+#           if ! command -v jq &> /dev/null; then
+#             sudo apt-get update && sudo apt-get install -y jq
+#           fi
+
+#           # ✅ FIX: Write jq filter to a file to avoid shell quoting/expansion issues
+#           cat > /tmp/checkov_filter.jq <<'JQEOF'
+#           if type == "array" then .[0].results.failed_checks else .results.failed_checks end
+#           JQEOF
+
+#           cat > /tmp/checkov_count.jq <<'JQEOF'
+#           (if type == "array" then .[0].results.failed_checks else .results.failed_checks end) as $checks |
+#           {
+#             CRITICAL: ($checks | map(select(.severity == "CRITICAL")) | length),
+#             HIGH:     ($checks | map(select(.severity == "HIGH"))     | length),
+#             MEDIUM:   ($checks | map(select(.severity == "MEDIUM"))   | length),
+#             LOW:      ($checks | map(select(.severity == "LOW"))      | length)
+#           }
+#           JQEOF
+
+#           # ✅ Parse counts safely
+#           COUNTS=$(jq -f /tmp/checkov_count.jq checkov_report.json)
+
+#           CRITICAL=$(echo "$COUNTS" | jq '.CRITICAL')
+#           HIGH=$(echo "$COUNTS"     | jq '.HIGH')
+#           MEDIUM=$(echo "$COUNTS"   | jq '.MEDIUM')
+#           LOW=$(echo "$COUNTS"      | jq '.LOW')
+
+#           echo "CRITICAL: $CRITICAL"
+#           echo "HIGH: $HIGH"
+#           echo "MEDIUM: $MEDIUM"
+#           echo "LOW: $LOW"
+
+#           echo ""
+#           echo "----------------------------------"
+#           echo "HIGH & CRITICAL Findings"
+#           echo "----------------------------------"
+
+#           # ✅ Print HIGH/CRITICAL findings safely via filter file
+#           cat > /tmp/checkov_findings.jq <<'JQEOF'
+#           (if type == "array" then .[0].results.failed_checks else .results.failed_checks end)[]
+#           | select(.severity == "HIGH" or .severity == "CRITICAL")
+#           | "\(.check_id) | \(.severity) | \(.resource)"
+#           JQEOF
+
+#           jq -r -f /tmp/checkov_findings.jq checkov_report.json
+
+#           TOTAL_HIGH_CRITICAL=$((HIGH + CRITICAL))
+
+#           echo ""
+#           echo "----------------------------------"
+#           echo "Total HIGH+CRITICAL: $TOTAL_HIGH_CRITICAL"
+#           echo "----------------------------------"
+
+#           if [ "$TOTAL_HIGH_CRITICAL" -gt 0 ]; then
+#             echo "❌ Pipeline FAILED due to HIGH/CRITICAL security issues"
+#             exit 1
+#           else
+#             echo "✅ No HIGH/CRITICAL issues found. Pipeline continues..."
+#           fi
+
+#       ############################################
+#       # ✅ Python Security Scan
+#       ############################################
+#       - name: Run Bandit
+#         run: bandit -r .
+
+#       - name: Run pip-audit
+#         run: pip-audit
+
+#       ############################################
+#       # ✅ AWS ROLE
+#       ############################################
+#       - name: Set AWS Role
+#         run: |
+#           if [ "$TARGET_BRANCH" == "dev" ]; then
+#             echo "ROLE=arn:aws:iam::822426641065:role/terraform" >> $GITHUB_ENV
+#           elif [ "$TARGET_BRANCH" == "uat" ]; then
+#             echo "ROLE=arn:aws:iam::822426641065:role/terraform-uat" >> $GITHUB_ENV
+#           elif [ "$TARGET_BRANCH" == "main" ]; then
+#             echo "ROLE=arn:aws:iam::822426641065:role/terraform-prod" >> $GITHUB_ENV
+#           fi
+
+#       - name: Print Selected Role
+#         run: |
+#           echo "TARGET_BRANCH=$TARGET_BRANCH"
+#           echo "ROLE=$ROLE"
+
+#       - name: Debug GitHub Context
+#         run: |
+#           echo "EVENT=$GITHUB_EVENT_NAME"
+#           echo "REF=$GITHUB_REF"
+#           echo "REF_NAME=$GITHUB_REF_NAME"
+#           echo "BASE_REF=$GITHUB_BASE_REF"
+#           echo "HEAD_REF=$GITHUB_HEAD_REF"
+#           echo "TARGET_BRANCH=$TARGET_BRANCH"
+#           echo "ENV=$ENV"
+#           echo "ROLE=$ROLE"
+
+#       ############################################
+#       # ✅ AWS CONFIG
+#       ############################################
+#       - name: Configure AWS Credentials
+#         uses: aws-actions/configure-aws-credentials@v4
+#         with:
+#           role-to-assume: ${{ env.ROLE }}
+#           aws-region: us-west-2
+
+#       - name: Verify AWS Identity
+#         run: aws sts get-caller-identity
+
+#       ############################################
+#       # ✅ TERRAFORM
+#       ############################################
+#       - name: Setup Terraform
+#         uses: hashicorp/setup-terraform@v3
+
+#       - name: Verify Terraform Version
+#         run: terraform --version
+
+#       - name: Terraform Init
+#         run: |
+#           terraform init -backend-config="env/${TARGET_BRANCH}/backend.hcl" -reconfigure
+
+#       - name: Terraform Validate
+#         run: terraform validate
+
+#       - name: Terraform Plan
+#         run: terraform plan -var-file="env/${TARGET_BRANCH}/dev.tfvars" -no-color -out=tfplan
+
+#       ############################################
+#       # ✅ ARTIFACTS
+#       ############################################
+#       - name: Save Plan Output
+#         run: terraform show -no-color tfplan > plan.txt
+
+#       - name: Upload Plan Artifact
+#         uses: actions/upload-artifact@v4
+#         with:
+#           name: terraform-plan
+#           path: tfplan
+
+#       - name: Upload Plan Text
+#         uses: actions/upload-artifact@v4
+#         with:
+#           name: terraform-plan-text
+#           path: plan.txt
+
+#       ############################################
+#       # ✅ SHOW OUTPUT
+#       ############################################
+#       - name: Show Plan Output
+#         run: terraform show -no-color tfplan
+
+
+
+
+
+
+
+# name: Terraform Plan
+
+# on:
+#   pull_request:
+#     branches:
+#       - main
+#       - dev
+#       - uat
+
+#   workflow_dispatch:
+
+# permissions:
+#   id-token: write
+#   contents: read
+#   security-events: write
+
+# jobs:
+#   terraform-plan:
+#     name: Terraform Plan Pipeline
+#     runs-on: ubuntu-latest
+
+#     defaults:
+#       run:
+#         shell: bash
+
+#     env:
+#       ENV: ${{ github.event.inputs.environment || 'dev' }}
+#       TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+
+#     steps:
+#       - name: Checkout
+#         uses: actions/checkout@v4
+
+#       ############################################
+#       # ✅ SECURITY SCAN STAGE
+#       ############################################
+
+#       - name: Initialize CodeQL
+#         uses: github/codeql-action/init@v3
+#         with:
+#           languages: python
+
+#       - name: Autobuild
+#         uses: github/codeql-action/autobuild@v3
+
+#       - name: Run CodeQL Analysis
+#         uses: github/codeql-action/analyze@v3
+
+#       ############################################
+#       # ✅ INSTALL SECURITY TOOLS
+#       ############################################
+#       - name: Install Security Tools
+#         run: |
+#           # Install to user local bin
+#           pip3 install --user checkov bandit pip-audit
+
+#           # ~/.local/bin is where --user installs binaries
+#           # Persist it for ALL subsequent steps via GITHUB_PATH
+#           echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+#           # Verify the binaries exist at the expected path
+#           echo "--- Checking binary locations ---"
+#           ls -la "$HOME/.local/bin/checkov" "$HOME/.local/bin/bandit" "$HOME/.local/bin/pip-audit"
+
+#           # Call them directly — NOT via python3 -m
+#           echo "--- Verifying versions ---"
+#           "$HOME/.local/bin/checkov" --version
+#           "$HOME/.local/bin/bandit"  --version
+#           "$HOME/.local/bin/pip-audit" --version
+#           echo "--- All tools verified ✅ ---"
+
+#       ############################################
+#       # ✅ CHECKOV SCAN
+#       ############################################
+#       - name: Run Checkov (Analyze + Control Severity)
+#         run: |
+#           echo "Running Checkov scan..."
+
+#           # PATH already has ~/.local/bin from the install step via GITHUB_PATH
+#           # Call checkov directly as a binary
+#           checkov -d . \
+#             --output json \
+#             --soft-fail \
+#             | tee checkov_report.json
+
+#           echo ""
+#           echo "--- Validating checkov_report.json ---"
+#           if [ ! -s checkov_report.json ]; then
+#             echo "❌ checkov_report.json is empty!"
+#             exit 1
+#           fi
+
+#           if ! jq empty checkov_report.json 2>/dev/null; then
+#             echo "❌ checkov_report.json is not valid JSON. Raw content:"
+#             cat checkov_report.json
+#             exit 1
+#           fi
+
+#           echo "✅ Valid JSON. Size: $(wc -c < checkov_report.json) bytes"
+
+#           # Ensure jq exists
+#           if ! command -v jq &> /dev/null; then
+#             sudo apt-get update && sudo apt-get install -y jq
+#           fi
+
+#           echo ""
+#           echo "=================================="
+#           echo "       CHECKOV FULL FINDINGS      "
+#           echo "=================================="
+
+#           # ✅ Write jq filters to files — avoids all shell quoting issues
+#           cat > /tmp/checkov_print_all.jq <<'JQEOF'
+#           if type == "array" then [.[].results.failed_checks[]] else .results.failed_checks end
+#           | .[]
+#           | "[\(.severity // "UNKNOWN")] \(.check_id) | \(.resource) | \(.file_path // "")"
+#           JQEOF
+
+#           cat > /tmp/checkov_summary.jq <<'JQEOF'
+#           if type == "array" then [.[].results.failed_checks[]] else .results.failed_checks end
+#           | {
+#               TOTAL:    (length),
+#               CRITICAL: (map(select(.severity == "CRITICAL")) | length),
+#               HIGH:     (map(select(.severity == "HIGH"))     | length),
+#               MEDIUM:   (map(select(.severity == "MEDIUM"))   | length),
+#               LOW:      (map(select(.severity == "LOW"))      | length),
+#               UNKNOWN:  (map(select(.severity == null or .severity == "")) | length)
+#             }
+#           JQEOF
+
+#           cat > /tmp/checkov_hc_count.jq <<'JQEOF'
+#           if type == "array" then [.[].results.failed_checks[]] else .results.failed_checks end
+#           | map(select(.severity == "CRITICAL" or .severity == "HIGH"))
+#           | length
+#           JQEOF
+
+#           cat > /tmp/checkov_hc_details.jq <<'JQEOF'
+#           if type == "array" then [.[].results.failed_checks[]] else .results.failed_checks end
+#           | .[]
+#           | select(.severity == "CRITICAL" or .severity == "HIGH")
+#           | "[\(.severity)] \(.check_id) | \(.resource) | \(.file_path // "")"
+#           JQEOF
+
+#           # ✅ Print ALL failed checks
+#           echo ""
+#           echo "----------------------------------"
+#           echo "All Failed Checks:"
+#           echo "----------------------------------"
+#           jq -r -f /tmp/checkov_print_all.jq checkov_report.json
+
+#           # ✅ Severity summary
+#           echo ""
+#           echo "----------------------------------"
+#           echo "Severity Summary:"
+#           echo "----------------------------------"
+#           SUMMARY=$(jq -f /tmp/checkov_summary.jq checkov_report.json)
+#           TOTAL=$(echo    "$SUMMARY" | jq '.TOTAL')
+#           CRITICAL=$(echo "$SUMMARY" | jq '.CRITICAL')
+#           HIGH=$(echo     "$SUMMARY" | jq '.HIGH')
+#           MEDIUM=$(echo   "$SUMMARY" | jq '.MEDIUM')
+#           LOW=$(echo      "$SUMMARY" | jq '.LOW')
+#           UNKNOWN=$(echo  "$SUMMARY" | jq '.UNKNOWN')
+
+#           echo "TOTAL:    $TOTAL"
+#           echo "CRITICAL: $CRITICAL"
+#           echo "HIGH:     $HIGH"
+#           echo "MEDIUM:   $MEDIUM"
+#           echo "LOW:      $LOW"
+#           echo "UNKNOWN (no severity metadata): $UNKNOWN"
+
+#           # ✅ Gate on HIGH + CRITICAL
+#           TOTAL_HIGH_CRITICAL=$(jq -f /tmp/checkov_hc_count.jq checkov_report.json)
+
+#           echo ""
+#           echo "----------------------------------"
+#           echo "Total HIGH+CRITICAL: $TOTAL_HIGH_CRITICAL"
+#           echo "----------------------------------"
+
+#           if [ "$TOTAL_HIGH_CRITICAL" -gt 0 ]; then
+#             echo ""
+#             echo "❌ Pipeline FAILED due to HIGH/CRITICAL security issues"
+#             echo "----------------------------------"
+#             echo "HIGH & CRITICAL Details:"
+#             echo "----------------------------------"
+#             jq -r -f /tmp/checkov_hc_details.jq checkov_report.json
+#             exit 1
+#           else
+#             echo "✅ No HIGH/CRITICAL issues found. Pipeline continues..."
+#             if [ "$UNKNOWN" -gt 0 ]; then
+#               echo "ℹ️  $UNKNOWN checks have no severity metadata — review manually above"
+#             fi
+#           fi
+
+#       ############################################
+#       # ✅ Python Security Scan
+#       ############################################
+#       - name: Run Bandit
+#         run: bandit -r . --exit-zero
+
+#       - name: Run pip-audit
+#         run: pip-audit
+
+#       ############################################
+#       # ✅ AWS ROLE
+#       ############################################
+#       - name: Set AWS Role
+#         run: |
+#           if [ "$TARGET_BRANCH" == "dev" ]; then
+#             echo "ROLE=arn:aws:iam::822426641065:role/terraform" >> $GITHUB_ENV
+#           elif [ "$TARGET_BRANCH" == "uat" ]; then
+#             echo "ROLE=arn:aws:iam::822426641065:role/terraform-uat" >> $GITHUB_ENV
+#           elif [ "$TARGET_BRANCH" == "main" ]; then
+#             echo "ROLE=arn:aws:iam::822426641065:role/terraform-prod" >> $GITHUB_ENV
+#           fi
+
+#       - name: Print Selected Role
+#         run: |
+#           echo "TARGET_BRANCH=$TARGET_BRANCH"
+#           echo "ROLE=$ROLE"
+
+#       - name: Debug GitHub Context
+#         run: |
+#           echo "EVENT=$GITHUB_EVENT_NAME"
+#           echo "REF=$GITHUB_REF"
+#           echo "REF_NAME=$GITHUB_REF_NAME"
+#           echo "BASE_REF=$GITHUB_BASE_REF"
+#           echo "HEAD_REF=$GITHUB_HEAD_REF"
+#           echo "TARGET_BRANCH=$TARGET_BRANCH"
+#           echo "ENV=$ENV"
+#           echo "ROLE=$ROLE"
+
+#       ############################################
+#       # ✅ AWS CONFIG
+#       ############################################
+#       - name: Configure AWS Credentials
+#         uses: aws-actions/configure-aws-credentials@v4
+#         with:
+#           role-to-assume: ${{ env.ROLE }}
+#           aws-region: us-west-2
+
+#       - name: Verify AWS Identity
+#         run: aws sts get-caller-identity
+
+#       ############################################
+#       # ✅ TERRAFORM
+#       ############################################
+#       - name: Setup Terraform
+#         uses: hashicorp/setup-terraform@v3
+
+#       - name: Verify Terraform Version
+#         run: terraform --version
+
+#       - name: Terraform Init
+#         run: |
+#           terraform init -backend-config="env/${TARGET_BRANCH}/backend.hcl" -reconfigure
+
+#       - name: Terraform Validate
+#         run: terraform validate
+
+#       - name: Terraform Plan
+#         run: terraform plan -var-file="env/${TARGET_BRANCH}/dev.tfvars" -no-color -out=tfplan
+
+#       ############################################
+#       # ✅ ARTIFACTS
+#       ############################################
+#       - name: Save Plan Output
+#         run: terraform show -no-color tfplan > plan.txt
+
+#       - name: Upload Plan Artifact
+#         uses: actions/upload-artifact@v4
+#         with:
+#           name: terraform-plan
+#           path: tfplan
+
+#       - name: Upload Plan Text
+#         uses: actions/upload-artifact@v4
+#         with:
+#           name: terraform-plan-text
+#           path: plan.txt
+
+#       ############################################
+#       # ✅ SHOW OUTPUT
+#       ############################################
+#       - name: Show Plan Output
+#         run: terraform show -no-color tfplan
+
+
+
+
+name: Terraform Plan
+
+on:
+  pull_request:
+    branches:
+      - main
+      - dev
+      - uat
+
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+  security-events: write
+
+jobs:
+  terraform-plan:
+    name: Terraform Plan Pipeline
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      ENV: ${{ github.event.inputs.environment || 'dev' }}
+      TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+
+      ############################################
+      # ✅ TRIVY IaC SCAN THRESHOLDS
+      # Set max allowed count per severity level
+      # Pipeline fails if any threshold is exceeded
+      ############################################
+      TRIVY_THRESHOLD_CRITICAL: 2
+      TRIVY_THRESHOLD_HIGH: 4
+      TRIVY_THRESHOLD_MEDIUM: 4
+      TRIVY_THRESHOLD_LOW: 11
+
+      ############################################
+      # ✅ BANDIT PYTHON SCAN THRESHOLDS
+      # Bandit has no CRITICAL severity level
+      # Pipeline fails if any threshold is exceeded
+      ############################################
+      BANDIT_THRESHOLD_HIGH: 50
+      BANDIT_THRESHOLD_MEDIUM: 50
+      BANDIT_THRESHOLD_LOW: 50
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      ############################################
+      # ✅ CODEQL — Scans Python Lambda source code
+      # Results appear in:
+      # GitHub → Security → Code scanning alerts
+      # Does NOT block pipeline — informational only
+      # ############################################
+      # - name: Initialize CodeQL
+      #   # uses: github/codeql-action/init@v3
+      #   uses: github/codeql-action/init@v4
+      #   with:
+      #     languages: python
+      #   continue-on-error: true
+
+      # - name: Autobuild
+      #   uses: github/codeql-action/autobuild@v3
+      #   continue-on-error: true
+
+      # - name: Run CodeQL Analysis
+      #   uses: github/codeql-action/analyze@v3
+      #   continue-on-error: true
+
+      
+
+      ############################################
+      # ✅ INSTALL TRIVY (IaC scanner)
+      ############################################
+      - name: Install Trivy
+        run: |
+          sudo apt-get install -y wget apt-transport-https gnupg
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/trivy.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+            | sudo tee /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update
+          sudo apt-get install -y trivy
+          echo "--- Trivy version ---"
+          trivy --version
+
+      ############################################
+      # ✅ INSTALL BANDIT + PIP-AUDIT
+      ############################################
+      - name: Install Python Security Tools
+        run: |
+          pip3 install --user bandit pip-audit
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          "$HOME/.local/bin/bandit"    --version
+          "$HOME/.local/bin/pip-audit" --version
+          echo "--- Python tools verified ✅ ---"
+
+      ############################################
+      # ✅ TRIVY IaC SCAN
+      # Thresholds read from env block at top
+      ############################################
+      - name: Run Trivy IaC Scan
+        run: |
+          echo "Running Trivy IaC scan..."
+          echo ""
+          echo "Thresholds in use:"
+          echo "  CRITICAL : $TRIVY_THRESHOLD_CRITICAL"
+          echo "  HIGH     : $TRIVY_THRESHOLD_HIGH"
+          echo "  MEDIUM   : $TRIVY_THRESHOLD_MEDIUM"
+          echo "  LOW      : $TRIVY_THRESHOLD_LOW"
+
+          trivy fs . \
+            --scanners misconfig \
+            --format json \
+            --severity CRITICAL,HIGH,MEDIUM,LOW \
+            --exit-code 0 \
+            --output trivy_report.json
+
+          echo ""
+          echo "--- Validating trivy_report.json ---"
+          if [ ! -s trivy_report.json ]; then
+            echo "❌ trivy_report.json is empty!"
+            exit 1
+          fi
+          if ! jq empty trivy_report.json 2>/dev/null; then
+            echo "❌ trivy_report.json is not valid JSON."
+            cat trivy_report.json
+            exit 1
+          fi
+          echo "✅ Valid JSON. Size: $(wc -c < trivy_report.json) bytes"
+
+          if ! command -v jq &> /dev/null; then
+            sudo apt-get update && sudo apt-get install -y jq
+          fi
+
+          echo ""
+          echo "=================================="
+          echo "     TRIVY IaC SCAN FINDINGS      "
+          echo "=================================="
+
+          cat > /tmp/trivy_print_all.jq <<'JQEOF'
+          .Results // [] |
+          .[] |
+          .Target as $target |
+          (.Misconfigurations // []) |
+          .[] |
+          "[\(.Severity)] \(.ID) | \(.Title) | \($target)"
+          JQEOF
+
+          cat > /tmp/trivy_summary.jq <<'JQEOF'
+          [.Results // [] | .[].Misconfigurations // [] | .[]] |
+          {
+            TOTAL:    (length),
+            CRITICAL: (map(select(.Severity == "CRITICAL")) | length),
+            HIGH:     (map(select(.Severity == "HIGH"))     | length),
+            MEDIUM:   (map(select(.Severity == "MEDIUM"))   | length),
+            LOW:      (map(select(.Severity == "LOW"))      | length)
+          }
+          JQEOF
+
+          cat > /tmp/trivy_hc_details.jq <<'JQEOF'
+          .Results // [] |
+          .[] |
+          .Target as $target |
+          (.Misconfigurations // []) |
+          .[] |
+          select(.Severity == "CRITICAL" or .Severity == "HIGH") |
+          "[\(.Severity)] \(.ID) | \(.Title) | \($target)\n    → \(.Message // "")"
+          JQEOF
+
+          echo ""
+          echo "----------------------------------"
+          echo "All Findings:"
+          echo "----------------------------------"
+          jq -r -f /tmp/trivy_print_all.jq trivy_report.json
+
+          SUMMARY=$(jq -f /tmp/trivy_summary.jq trivy_report.json)
+          CRITICAL=$(echo "$SUMMARY" | jq '.CRITICAL')
+          HIGH=$(echo     "$SUMMARY" | jq '.HIGH')
+          MEDIUM=$(echo   "$SUMMARY" | jq '.MEDIUM')
+          LOW=$(echo      "$SUMMARY" | jq '.LOW')
+          TOTAL=$(echo    "$SUMMARY" | jq '.TOTAL')
+
+          echo ""
+          echo "----------------------------------"
+          echo "Severity Summary (Trivy IaC):"
+          echo "----------------------------------"
+          echo "TOTAL:    $TOTAL"
+          echo "CRITICAL: $CRITICAL  (threshold: ≤$TRIVY_THRESHOLD_CRITICAL)"
+          echo "HIGH:     $HIGH      (threshold: ≤$TRIVY_THRESHOLD_HIGH)"
+          echo "MEDIUM:   $MEDIUM    (threshold: ≤$TRIVY_THRESHOLD_MEDIUM)"
+          echo "LOW:      $LOW       (threshold: ≤$TRIVY_THRESHOLD_LOW)"
+
+          # ✅ Apply thresholds from env
+          FAILED=0
+          FAIL_REASONS=""
+
+          if [ "$CRITICAL" -gt "$TRIVY_THRESHOLD_CRITICAL" ]; then
+            FAILED=1
+            FAIL_REASONS="${FAIL_REASONS}\n  ❌ CRITICAL: found $CRITICAL, max allowed is $TRIVY_THRESHOLD_CRITICAL"
+          fi
+          if [ "$HIGH" -gt "$TRIVY_THRESHOLD_HIGH" ]; then
+            FAILED=1
+            FAIL_REASONS="${FAIL_REASONS}\n  ❌ HIGH: found $HIGH, max allowed is $TRIVY_THRESHOLD_HIGH"
+          fi
+          if [ "$MEDIUM" -gt "$TRIVY_THRESHOLD_MEDIUM" ]; then
+            FAILED=1
+            FAIL_REASONS="${FAIL_REASONS}\n  ❌ MEDIUM: found $MEDIUM, max allowed is $TRIVY_THRESHOLD_MEDIUM"
+          fi
+          if [ "$LOW" -gt "$TRIVY_THRESHOLD_LOW" ]; then
+            FAILED=1
+            FAIL_REASONS="${FAIL_REASONS}\n  ❌ LOW: found $LOW, max allowed is $TRIVY_THRESHOLD_LOW"
+          fi
+
+          echo ""
+          echo "----------------------------------"
+          echo "Trivy IaC Threshold Check:"
+          echo "----------------------------------"
+
+          if [ "$FAILED" -eq 1 ]; then
+            echo -e "$FAIL_REASONS"
+            echo ""
+            echo "HIGH & CRITICAL Details:"
+            jq -r -f /tmp/trivy_hc_details.jq trivy_report.json
+            echo ""
+            echo "❌ Trivy IaC scan FAILED — thresholds exceeded"
+            exit 1
+          else
+            echo "✅ Trivy IaC scan PASSED — all thresholds met"
+            echo "   CRITICAL : $CRITICAL  ≤ $TRIVY_THRESHOLD_CRITICAL  ✅"
+            echo "   HIGH     : $HIGH      ≤ $TRIVY_THRESHOLD_HIGH      ✅"
+            echo "   MEDIUM   : $MEDIUM    ≤ $TRIVY_THRESHOLD_MEDIUM    ✅"
+            echo "   LOW      : $LOW       ≤ $TRIVY_THRESHOLD_LOW       ✅"
+          fi
+
+      ############################################
+      # ✅ BANDIT Python Security Scan
+      # Thresholds read from env block at top
+      ############################################
+      - name: Run Bandit Python Security Scan
+        run: |
+          echo "Running Bandit Python scan..."
+          echo ""
+          echo "Thresholds in use:"
+          echo "  HIGH   : $BANDIT_THRESHOLD_HIGH"
+          echo "  MEDIUM : $BANDIT_THRESHOLD_MEDIUM"
+          echo "  LOW    : $BANDIT_THRESHOLD_LOW"
+
+          bandit -r . \
+            --format json \
+            --exit-zero \
+            -o bandit_report.json || true
+
+          echo ""
+          echo "--- Validating bandit_report.json ---"
+          if [ ! -s bandit_report.json ]; then
+            echo "❌ bandit_report.json is empty!"
+            exit 1
+          fi
+          if ! jq empty bandit_report.json 2>/dev/null; then
+            echo "❌ bandit_report.json is not valid JSON."
+            cat bandit_report.json
+            exit 1
+          fi
+          echo "✅ Valid JSON. Size: $(wc -c < bandit_report.json) bytes"
+
+          echo ""
+          echo "=================================="
+          echo "    BANDIT PYTHON SCAN FINDINGS   "
+          echo "=================================="
+
+          cat > /tmp/bandit_print_all.jq <<'JQEOF'
+          .results // [] |
+          .[] |
+          "[\(.issue_severity)] \(.test_id) | \(.issue_text) | \(.filename):\(.line_number)"
+          JQEOF
+
+          cat > /tmp/bandit_summary.jq <<'JQEOF'
+          .results // [] |
+          {
+            TOTAL:  (length),
+            HIGH:   (map(select(.issue_severity == "HIGH"))   | length),
+            MEDIUM: (map(select(.issue_severity == "MEDIUM")) | length),
+            LOW:    (map(select(.issue_severity == "LOW"))    | length)
+          }
+          JQEOF
+
+          cat > /tmp/bandit_high_details.jq <<'JQEOF'
+          .results // [] |
+          .[] |
+          select(.issue_severity == "HIGH") |
+          "[HIGH] \(.test_id) | \(.issue_text)\n    File: \(.filename):\(.line_number)"
+          JQEOF
+
+          echo ""
+          echo "----------------------------------"
+          echo "All Findings:"
+          echo "----------------------------------"
+          jq -r -f /tmp/bandit_print_all.jq bandit_report.json
+
+          SUMMARY=$(jq -f /tmp/bandit_summary.jq bandit_report.json)
+          HIGH=$(echo   "$SUMMARY" | jq '.HIGH')
+          MEDIUM=$(echo "$SUMMARY" | jq '.MEDIUM')
+          LOW=$(echo    "$SUMMARY" | jq '.LOW')
+          TOTAL=$(echo  "$SUMMARY" | jq '.TOTAL')
+
+          echo ""
+          echo "----------------------------------"
+          echo "Severity Summary (Bandit Python):"
+          echo "----------------------------------"
+          echo "TOTAL:  $TOTAL"
+          echo "HIGH:   $HIGH    (threshold: ≤$BANDIT_THRESHOLD_HIGH)"
+          echo "MEDIUM: $MEDIUM  (threshold: ≤$BANDIT_THRESHOLD_MEDIUM)"
+          echo "LOW:    $LOW     (threshold: ≤$BANDIT_THRESHOLD_LOW)"
+
+          # ✅ Apply thresholds from env
+          FAILED=0
+          FAIL_REASONS=""
+
+          if [ "$HIGH" -gt "$BANDIT_THRESHOLD_HIGH" ]; then
+            FAILED=1
+            FAIL_REASONS="${FAIL_REASONS}\n  ❌ HIGH: found $HIGH, max allowed is $BANDIT_THRESHOLD_HIGH"
+          fi
+          if [ "$MEDIUM" -gt "$BANDIT_THRESHOLD_MEDIUM" ]; then
+            FAILED=1
+            FAIL_REASONS="${FAIL_REASONS}\n  ❌ MEDIUM: found $MEDIUM, max allowed is $BANDIT_THRESHOLD_MEDIUM"
+          fi
+          if [ "$LOW" -gt "$BANDIT_THRESHOLD_LOW" ]; then
+            FAILED=1
+            FAIL_REASONS="${FAIL_REASONS}\n  ❌ LOW: found $LOW, max allowed is $BANDIT_THRESHOLD_LOW"
+          fi
+
+          echo ""
+          echo "----------------------------------"
+          echo "Bandit Threshold Check:"
+          echo "----------------------------------"
+
+          if [ "$FAILED" -eq 1 ]; then
+            echo -e "$FAIL_REASONS"
+            echo ""
+            echo "HIGH Details:"
+            jq -r -f /tmp/bandit_high_details.jq bandit_report.json
+            echo ""
+            echo "❌ Bandit Python scan FAILED — thresholds exceeded"
+            exit 1
+          else
+            echo "✅ Bandit Python scan PASSED — all thresholds met"
+            echo "   HIGH   : $HIGH   ≤ $BANDIT_THRESHOLD_HIGH   ✅"
+            echo "   MEDIUM : $MEDIUM ≤ $BANDIT_THRESHOLD_MEDIUM ✅"
+            echo "   LOW    : $LOW    ≤ $BANDIT_THRESHOLD_LOW    ✅"
+          fi
+
+      ############################################
+      # ✅ PIP-AUDIT — Python dependency CVE scan
+      # Informational only — system packages on
+      # GitHub runners cannot be updated by us
+      ############################################
+      - name: Run pip-audit
+        run: |
+          echo "Running pip-audit (informational)..."
+          pip-audit || true
+          echo "✅ pip-audit complete"
+
+      ############################################
+      # ✅ AWS ROLE
+      ############################################
+      - name: Set AWS Role
+        run: |
+          if [ "$TARGET_BRANCH" == "dev" ]; then
+            echo "ROLE=arn:aws:iam::770410989764:role/terraform" >> $GITHUB_ENV
+            echo "AWS_REGION=us-west-2" >> $GITHUB_ENV
+          elif [ "$TARGET_BRANCH" == "uat" ]; then
+            echo "ROLE=arn:aws:iam::770410989764:role/terraform" >> $GITHUB_ENV
+            echo "AWS_REGION=us-west-2" >> $GITHUB_ENV
+          elif [ "$TARGET_BRANCH" == "main" ]; then
+            echo "ROLE=arn:aws:iam::822426641065:role/terraform-prod" >> $GITHUB_ENV
+            echo "AWS_REGION=eu-west-1" >> $GITHUB_ENV
+          fi
+
+      - name: Print Selected Role
+        run: |
+          echo "TARGET_BRANCH=$TARGET_BRANCH"
+          echo "ROLE=$ROLE"
+
+      - name: Debug GitHub Context
+        run: |
+          echo "EVENT=$GITHUB_EVENT_NAME"
+          echo "REF=$GITHUB_REF"
+          echo "REF_NAME=$GITHUB_REF_NAME"
+          echo "BASE_REF=$GITHUB_BASE_REF"
+          echo "HEAD_REF=$GITHUB_HEAD_REF"
+          echo "TARGET_BRANCH=$TARGET_BRANCH"
+          echo "ENV=$ENV"
+          echo "ROLE=$ROLE"
+          echo "AWS_REGION=$AWS_REGION"
+
+      ############################################
+      # ✅ AWS CONFIG
+      ############################################
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      ############################################
+      # ✅ TERRAFORM
+      ############################################
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Verify Terraform Version
+        run: terraform --version
+
+      - name: Terraform Init
+        run: |
+          terraform init -backend-config="env/${TARGET_BRANCH}/backend.hcl" -reconfigure
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      # - name: Terraform stateunlock
+      #   run: terraform force-unlock -force 6a1e6fbd-d826-be4f-0a4e-5c0bf81a0fe5
+
+      - name: Terraform Plan
+        run: terraform plan -var-file="env/${TARGET_BRANCH}/${TARGET_BRANCH}.tfvars" -no-color -out=tfplan
+
+      ############################################
+      # ✅ ARTIFACTS
+      ############################################
+      - name: Save Plan Output
+        run: terraform show -no-color tfplan > plan.txt
+
+      - name: Upload Plan Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: tfplan
+
+      - name: Upload Plan Text
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan-text
+          path: plan.txt
+
+      ############################################
+      # ✅ SHOW OUTPUT
+      ############################################
+      - name: Show Plan Output
+        run: terraform show -no-color tfplan

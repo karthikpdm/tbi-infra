@@ -1,0 +1,446 @@
+# name: Terraform + Amplify Deployment
+
+# on:
+#   push:
+#     branches:
+#       - dev
+#       - uat
+#       - main
+
+
+
+# jobs:
+#   deploy:
+#     name: Deploy app to amplify
+#     runs-on: ubuntu-latest
+
+#     defaults:
+#       run:
+#         shell: bash
+
+#     permissions:
+#       id-token: write
+#       contents: read
+
+#     env:
+#       ENV: ${{ github.base_ref || github.ref_name }}
+#       BRANCH : feature/github-actions
+
+#     steps:
+#       ############################################
+#       # Checkout Code
+#       ############################################
+#       - name: Checkout
+#         uses: actions/checkout@v4
+
+#       ############################################
+#       # Set Environment + Role + Amplify Name
+#       ############################################
+#       - name: Set AWS Role
+#         run: |
+#           if [ "$ENV" == "dev" ]; then
+#             echo "ROLE=arn:aws:iam::770410989764:role/gihub-terraform" >> $GITHUB_ENV
+#           elif [ "$ENV" == "uat" ]; then
+#             echo "ROLE=arn:aws:iam::822426641065:role/terraform-uat" >> $GITHUB_ENV
+#           elif [ "$ENV" == "main" ]; then
+#             echo "ROLE=arn:aws:iam::822426641065:role/terraform-prod" >> $GITHUB_ENV
+#           fi
+      
+#       # ✅ Existing debug (UNCHANGED)
+#       - name: Print Selected Role (Before Assume)
+#         run: |
+#           echo "ENV=$ENV"
+#           echo "ROLE_TO_ASSUME=$ROLE"
+
+#           echo "AMPLIFY_APP_NAME=tbi_dems_amplify_${ENV}"
+
+#           echo "BRANCH=$BRANCH"
+
+      
+
+#       ############################################
+#       # Configure AWS (OIDC)
+#       ############################################
+#       - name: Configure AWS Credentials
+#         uses: aws-actions/configure-aws-credentials@v4
+#         with:
+#           role-to-assume: ${{ env.ROLE }}
+#           aws-region: us-west-2
+
+#       - name: Verify AWS Identity
+#         run: aws sts get-caller-identity
+
+      
+#       ############################################
+#       # Install jq (required)
+#       ############################################
+#       - name: Install jq
+#         run: sudo apt-get update && sudo apt-get install -y jq
+
+#       ############################################
+#       # Deploy Amplify (Manual trigger)
+#       ############################################
+#       - name: Deploy to Amplify
+#         run: |
+#           echo "Verifying AWS Identity"
+#           aws sts get-caller-identity
+
+#           echo "Amplify App Name: $AMPLIFY_APP_NAME"
+
+#           echo "Listing apps:"
+#           aws amplify list-apps --region $AWS_REGION --query 'apps[*].name' --output text
+
+#           # Get app ID
+#           AMPLIFY_APP_ID=$(aws amplify list-apps \
+#             --region $AWS_REGION \
+#             --query "apps[?name=='$AMPLIFY_APP_NAME'].appId" \
+#             --output text)
+
+#           echo "App ID: $AMPLIFY_APP_ID"
+
+#           if [ -z "$AMPLIFY_APP_ID" ]; then
+#             echo "ERROR: Amplify App not found"
+#             exit 1
+#           fi
+
+#           echo "Branch: $BRANCH"
+
+#           # Trigger deployment
+#           START_JOB_OUTPUT=$(aws amplify start-job \
+#             --region $AWS_REGION \
+#             --app-id $AMPLIFY_APP_ID \
+#             --branch-name $BRANCH \
+#             --job-type RELEASE)
+
+#           JOB_ID=$(echo "$START_JOB_OUTPUT" | jq -r '.jobSummary.jobId')
+
+#           echo "Started Job ID: $JOB_ID"
+
+#           echo "Monitoring deployment..."
+
+#           while true; do
+#             JOB_STATUS=$(aws amplify get-job \
+#               --region $AWS_REGION \
+#               --app-id $AMPLIFY_APP_ID \
+#               --branch-name $BRANCH \
+#               --job-id $JOB_ID \
+#               --query 'job.summary.status' \
+#               --output text)
+
+#             echo "Status: $JOB_STATUS"
+
+#             if [ "$JOB_STATUS" == "SUCCEED" ]; then
+#               echo "✅ Deployment successful"
+#               break
+#             elif [ "$JOB_STATUS" == "FAILED" ]; then
+#               echo "❌ Deployment failed"
+#               exit 1
+#             elif [ "$JOB_STATUS" == "CANCELLED" ] || [ "$JOB_STATUS" == "CANCELLING" ]; then
+#               echo "❌ Deployment cancelled"
+#               exit 1
+#             fi
+
+#             sleep 20
+#           done
+
+
+
+
+
+
+
+
+
+
+
+name: Terraform Plan
+
+on:
+  pull_request:
+    branches:
+      - main
+      - dev
+      - uat
+
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+  security-events: write
+
+jobs:
+  terraform-plan:
+    name: Terraform Plan Pipeline
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      ENV: ${{ github.event.inputs.environment || 'dev' }}
+      TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+
+      ############################################
+      # ✅ TRIVY IaC SCAN THRESHOLDS
+      # Set max allowed count per severity level
+      # Pipeline fails if any threshold is exceeded
+      ############################################
+      TRIVY_THRESHOLD_CRITICAL: 0
+      TRIVY_THRESHOLD_HIGH: 1
+      TRIVY_THRESHOLD_MEDIUM: 4
+      TRIVY_THRESHOLD_LOW: 11
+
+      
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      
+      ############################################
+      # ✅ INSTALL TRIVY (IaC scanner)
+      ############################################
+      - name: Install Trivy
+        run: |
+          sudo apt-get install -y wget apt-transport-https gnupg
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/trivy.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+            | sudo tee /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update
+          sudo apt-get install -y trivy
+          echo "--- Trivy version ---"
+          trivy --version
+
+     
+      ############################################
+      # ✅ TRIVY IaC SCAN
+      # Thresholds read from env block at top
+      ############################################
+      - name: Run Trivy IaC Scan
+        run: |
+          echo "Running Trivy IaC scan..."
+          echo ""
+          echo "Thresholds in use:"
+          echo "  CRITICAL : $TRIVY_THRESHOLD_CRITICAL"
+          echo "  HIGH     : $TRIVY_THRESHOLD_HIGH"
+          echo "  MEDIUM   : $TRIVY_THRESHOLD_MEDIUM"
+          echo "  LOW      : $TRIVY_THRESHOLD_LOW"
+
+          trivy fs . \
+            --scanners misconfig \
+            --format json \
+            --severity CRITICAL,HIGH,MEDIUM,LOW \
+            --exit-code 0 \
+            --output trivy_report.json
+
+          echo ""
+          echo "--- Validating trivy_report.json ---"
+          if [ ! -s trivy_report.json ]; then
+            echo "❌ trivy_report.json is empty!"
+            exit 1
+          fi
+          if ! jq empty trivy_report.json 2>/dev/null; then
+            echo "❌ trivy_report.json is not valid JSON."
+            cat trivy_report.json
+            exit 1
+          fi
+          echo "✅ Valid JSON. Size: $(wc -c < trivy_report.json) bytes"
+
+          if ! command -v jq &> /dev/null; then
+            sudo apt-get update && sudo apt-get install -y jq
+          fi
+
+          echo ""
+          echo "=================================="
+          echo "     TRIVY IaC SCAN FINDINGS      "
+          echo "=================================="
+
+          cat > /tmp/trivy_print_all.jq <<'JQEOF'
+          .Results // [] |
+          .[] |
+          .Target as $target |
+          (.Misconfigurations // []) |
+          .[] |
+          "[\(.Severity)] \(.ID) | \(.Title) | \($target)"
+          JQEOF
+
+          cat > /tmp/trivy_summary.jq <<'JQEOF'
+          [.Results // [] | .[].Misconfigurations // [] | .[]] |
+          {
+            TOTAL:    (length),
+            CRITICAL: (map(select(.Severity == "CRITICAL")) | length),
+            HIGH:     (map(select(.Severity == "HIGH"))     | length),
+            MEDIUM:   (map(select(.Severity == "MEDIUM"))   | length),
+            LOW:      (map(select(.Severity == "LOW"))      | length)
+          }
+          JQEOF
+
+          cat > /tmp/trivy_hc_details.jq <<'JQEOF'
+          .Results // [] |
+          .[] |
+          .Target as $target |
+          (.Misconfigurations // []) |
+          .[] |
+          select(.Severity == "CRITICAL" or .Severity == "HIGH") |
+          "[\(.Severity)] \(.ID) | \(.Title) | \($target)\n    → \(.Message // "")"
+          JQEOF
+
+          echo ""
+          echo "----------------------------------"
+          echo "All Findings:"
+          echo "----------------------------------"
+          jq -r -f /tmp/trivy_print_all.jq trivy_report.json
+
+          SUMMARY=$(jq -f /tmp/trivy_summary.jq trivy_report.json)
+          CRITICAL=$(echo "$SUMMARY" | jq '.CRITICAL')
+          HIGH=$(echo     "$SUMMARY" | jq '.HIGH')
+          MEDIUM=$(echo   "$SUMMARY" | jq '.MEDIUM')
+          LOW=$(echo      "$SUMMARY" | jq '.LOW')
+          TOTAL=$(echo    "$SUMMARY" | jq '.TOTAL')
+
+          echo ""
+          echo "----------------------------------"
+          echo "Severity Summary (Trivy IaC):"
+          echo "----------------------------------"
+          echo "TOTAL:    $TOTAL"
+          echo "CRITICAL: $CRITICAL  (threshold: ≤$TRIVY_THRESHOLD_CRITICAL)"
+          echo "HIGH:     $HIGH      (threshold: ≤$TRIVY_THRESHOLD_HIGH)"
+          echo "MEDIUM:   $MEDIUM    (threshold: ≤$TRIVY_THRESHOLD_MEDIUM)"
+          echo "LOW:      $LOW       (threshold: ≤$TRIVY_THRESHOLD_LOW)"
+
+          # ✅ Apply thresholds from env
+          FAILED=0
+          FAIL_REASONS=""
+
+          if [ "$CRITICAL" -gt "$TRIVY_THRESHOLD_CRITICAL" ]; then
+            FAILED=1
+            FAIL_REASONS="${FAIL_REASONS}\n  ❌ CRITICAL: found $CRITICAL, max allowed is $TRIVY_THRESHOLD_CRITICAL"
+          fi
+          if [ "$HIGH" -gt "$TRIVY_THRESHOLD_HIGH" ]; then
+            FAILED=1
+            FAIL_REASONS="${FAIL_REASONS}\n  ❌ HIGH: found $HIGH, max allowed is $TRIVY_THRESHOLD_HIGH"
+          fi
+          if [ "$MEDIUM" -gt "$TRIVY_THRESHOLD_MEDIUM" ]; then
+            FAILED=1
+            FAIL_REASONS="${FAIL_REASONS}\n  ❌ MEDIUM: found $MEDIUM, max allowed is $TRIVY_THRESHOLD_MEDIUM"
+          fi
+          if [ "$LOW" -gt "$TRIVY_THRESHOLD_LOW" ]; then
+            FAILED=1
+            FAIL_REASONS="${FAIL_REASONS}\n  ❌ LOW: found $LOW, max allowed is $TRIVY_THRESHOLD_LOW"
+          fi
+
+          echo ""
+          echo "----------------------------------"
+          echo "Trivy IaC Threshold Check:"
+          echo "----------------------------------"
+
+          if [ "$FAILED" -eq 1 ]; then
+            echo -e "$FAIL_REASONS"
+            echo ""
+            echo "HIGH & CRITICAL Details:"
+            jq -r -f /tmp/trivy_hc_details.jq trivy_report.json
+            echo ""
+            echo "❌ Trivy IaC scan FAILED — thresholds exceeded"
+            exit 1
+          else
+            echo "✅ Trivy IaC scan PASSED — all thresholds met"
+            echo "   CRITICAL : $CRITICAL  ≤ $TRIVY_THRESHOLD_CRITICAL  ✅"
+            echo "   HIGH     : $HIGH      ≤ $TRIVY_THRESHOLD_HIGH      ✅"
+            echo "   MEDIUM   : $MEDIUM    ≤ $TRIVY_THRESHOLD_MEDIUM    ✅"
+            echo "   LOW      : $LOW       ≤ $TRIVY_THRESHOLD_LOW       ✅"
+          fi
+
+     
+      ############################################
+      # ✅ AWS ROLE
+      ############################################
+      - name: Set AWS Role
+        run: |
+          if [ "$TARGET_BRANCH" == "dev" ]; then
+            echo "ROLE=arn:aws:iam::770410989764:role/terraform" >> $GITHUB_ENV
+            echo "AWS_REGION=us-west-2" >> $GITHUB_ENV
+          elif [ "$TARGET_BRANCH" == "uat" ]; then
+            echo "ROLE=arn:aws:iam::770410989764:role/terraform" >> $GITHUB_ENV
+            echo "AWS_REGION=us-west-2" >> $GITHUB_ENV
+          elif [ "$TARGET_BRANCH" == "main" ]; then
+            echo "ROLE=arn:aws:iam::822426641065:role/terraform-prod" >> $GITHUB_ENV
+            echo "AWS_REGION=eu-west-1" >> $GITHUB_ENV
+          fi
+
+      - name: Print Selected Role
+        run: |
+          echo "TARGET_BRANCH=$TARGET_BRANCH"
+          echo "ROLE=$ROLE"
+
+      - name: Debug GitHub Context
+        run: |
+          echo "EVENT=$GITHUB_EVENT_NAME"
+          echo "REF=$GITHUB_REF"
+          echo "REF_NAME=$GITHUB_REF_NAME"
+          echo "BASE_REF=$GITHUB_BASE_REF"
+          echo "HEAD_REF=$GITHUB_HEAD_REF"
+          echo "TARGET_BRANCH=$TARGET_BRANCH"
+          echo "ENV=$ENV"
+          echo "ROLE=$ROLE"
+
+      ############################################
+      # ✅ AWS CONFIG
+      ############################################
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      ############################################
+      # ✅ TERRAFORM
+      ############################################
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Verify Terraform Version
+        run: terraform --version
+
+      - name: Terraform Init
+        run: |
+          terraform init -backend-config="env/${TARGET_BRANCH}/backend.hcl" -reconfigure
+
+      # - name: Terraform unlock
+      #   run: terraform force-unlock -force 7eac53d6-a45a-fc79-a04c-8de1f0eebccf
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        run: terraform plan -var-file="env/${TARGET_BRANCH}/${TARGET_BRANCH}.tfvars" -no-color -out=tfplan
+
+      ############################################
+      # ✅ ARTIFACTS
+      ############################################
+      - name: Save Plan Output
+        run: terraform show -no-color tfplan > plan.txt
+
+      - name: Upload Plan Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: tfplan
+
+      - name: Upload Plan Text
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan-text
+          path: plan.txt
+
+      ############################################
+      # ✅ SHOW OUTPUT
+      ############################################
+      - name: Show Plan Output
+        run: terraform show -no-color tfplan
